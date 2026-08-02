@@ -2,7 +2,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from collections import defaultdict
 from typing import Any, Generic, TypeVar, Iterator
-import importlib, inspect, functools, pathlib, os, platform, contextlib, sys, re, atexit, pickle, decimal, time
+import importlib, inspect, functools, pathlib, os, platform, contextlib, sys, re, atexit, pickle, decimal, time, ctypes, ctypes.util
 from tinygrad.helpers import CI, OSX, LRU, getenv, diskcache_get, diskcache_put, DEBUG, GlobalCounters, flat_mv, PROFILE, temp, colored, \
                              Context, DISABLE_COMPILER_CACHE, ALLOW_DEVICE_USAGE, MAX_BUFFER_SIZE, cpu_events, ProfileEvent, ProfilePointEvent, dedup
 from tinygrad.dtype import DType, ImageDType, PtrDType, dtypes, _to_np_dtype
@@ -11,6 +11,39 @@ from tinygrad.renderer import Renderer
 # **************** Device ****************
 
 ALL_DEVICES = ["METAL", "AMD", "NV", "CUDA", "QCOM", "GPU", "CPU", "LLVM", "DSP", "WEBGPU"]
+
+# Backends bind to their native libraries while being probed, which is not safe when the hardware they are written for is missing:
+#  * CUDA binds the driver with ctypes.CDLL(ctypes.util.find_library("cuda")). With no NVIDIA driver installed find_library returns None,
+#    which makes CDLL open the process itself instead of a shared library, so the CUDA symbols get resolved against everything already
+#    loaded. TensorFlow >= 2.20 loads libtensorflow_framework.so with RTLD_GLOBAL and it exports its own cuInit/cuGetErrorString stubs,
+#    which get picked up - cuInit then reports a failure and cuGetErrorString leaves the message pointer NULL, which check() dereferences
+#    while building the exception message, segfaulting the interpreter instead of moving on to the next backend.
+#  * AMD pulls in ops_llvm, which loads the system libLLVM into a process that may already hold a differently versioned one (TensorFlow
+#    links LLVM statically). The two get mixed by the dynamic linker and the process aborts with "free(): invalid pointer" on teardown.
+# Neither backend could work on such a machine anyway, so skip them while autodetecting. Asking for them explicitly is left untouched.
+CUDA_DRIVER_LIBRARIES = {"darwin": ("libcuda.dylib",), "win32": ("nvcuda.dll",)}
+DEFAULT_CUDA_DRIVER_LIBRARIES = ("libcuda.so.1", "libcuda.so")
+
+def cuda_driver_available() -> bool:
+  if ctypes.util.find_library("cuda") is not None: return True
+  # find_library shells out to ldconfig/gcc/objdump and returns None when none of them is available, so ask the dynamic linker directly
+  for library in CUDA_DRIVER_LIBRARIES.get(sys.platform, DEFAULT_CUDA_DRIVER_LIBRARIES):
+    with contextlib.suppress(OSError):
+      ctypes.CDLL(library)
+      return True
+  return False
+
+def amd_gpu_available() -> bool:
+  # /dev/kfd is what KFDIface needs, an AMD vendor PCI device is what PCIIface takes over
+  if os.path.exists("/dev/kfd"): return True
+  if not (pci_devices:=pathlib.Path("/sys/bus/pci/devices")).is_dir(): return False
+  for device in pci_devices.iterdir():
+    with contextlib.suppress(OSError, ValueError):
+      if int((device/"vendor").read_text().strip(), 16) == 0x1002: return True
+  return False
+
+BACKEND_AVAILABLE = {"CUDA": cuda_driver_available, "AMD": amd_gpu_available}
+
 class _Device:
   def __init__(self) -> None:
     self._devices = [x.stem[len("ops_"):].upper() for x in (pathlib.Path(__file__).parent/"runtime").iterdir() if x.stem.startswith("ops_")]
@@ -34,6 +67,7 @@ class _Device:
   def default(self) -> Compiled: return self[self.DEFAULT]
   def get_available_devices(self) -> Iterator[str]:
     for device in ALL_DEVICES:
+      if not BACKEND_AVAILABLE.get(device, lambda: True)(): continue
       with contextlib.suppress(Exception): yield self[device].device
   @functools.cached_property
   def DEFAULT(self) -> str:
